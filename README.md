@@ -34,9 +34,52 @@ Añade al bloque `mcp` de `~/.config/opencode/opencode.jsonc` (sustituye `<ruta>
 
 Define `CRONJOB_API_KEY=...` en `~/.config/opencode/.env` y reinicia opencode.
 
+## Configuración en Claude Code
+
+```bash
+claude mcp add --scope user cronjob \
+  -e CRONJOB_API_KEY=<tu-api-key> \
+  -- <ruta>/cronjob-mcp/.venv/bin/cronjob-mcp
+```
+
+## Varias cuentas
+
+Cada API key es una "cuenta" con nombre:
+
+| Variable                     | Cuenta      |
+|------------------------------|-------------|
+| `CRONJOB_API_KEY`            | `default`   |
+| `CRONJOB_API_KEY_<NOMBRE>`   | `<nombre>` (en minúsculas) |
+| `CRONJOB_ACCOUNT`            | cuenta usada por defecto (si no se indica, `default`) |
+
+Todas las herramientas aceptan un parámetro opcional `account`, y `cronjob_list_accounts` lista los nombres configurados (nunca las claves).
+
+Ejemplo con una segunda cuenta `trabajo` en Claude Code:
+
+```bash
+claude mcp add --scope user cronjob \
+  -e CRONJOB_API_KEY=<clave-personal> \
+  -e CRONJOB_API_KEY_TRABAJO=<clave-trabajo> \
+  -- <ruta>/cronjob-mcp/.venv/bin/cronjob-mcp
+```
+
+**Elegir la cuenta por proyecto** sin tocar la configuración global: en el proyecto, crea `.claude/settings.local.json` (Claude Code no lo sube a git) con
+
+```json
+{ "env": { "CRONJOB_ACCOUNT": "trabajo" } }
+```
+
+Claude Code pasa ese entorno al servidor MCP, así que en ese proyecto todas las llamadas usan la cuenta `trabajo` sin indicar `account`. La clave también puede vivir solo en ese proyecto: `{ "env": { "CRONJOB_API_KEY_TRABAJO": "...", "CRONJOB_ACCOUNT": "trabajo" } }`.
+
+En opencode funciona igual: añade las variables al bloque `environment` del servidor.
+
 ## Herramientas
 
+Todas aceptan `account` (opcional) para elegir la cuenta.
+
 Lectura (marcadas `readOnlyHint`):
+
+- `cronjob_list_accounts` — cuentas configuradas y cuál es la de por defecto (sin llamar a la API).
 
 - `cronjob_list_jobs` — lista todos los jobs con estado y horario.
 - `cronjob_job_details(job_id)` — configuración completa (auth, notificaciones, headers/body).

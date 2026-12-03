@@ -15,6 +15,13 @@ from mcp.types import ToolAnnotations
 ENDPOINT = "https://api.cron-job.org"
 TIMEOUT_S = 30
 
+# Multicuenta: CRONJOB_API_KEY es la cuenta 'default'; CRONJOB_API_KEY_<NOMBRE> añade
+# la cuenta '<nombre>'. CRONJOB_ACCOUNT elige la cuenta por defecto (p. ej. por proyecto).
+DEFAULT_KEY_VAR = "CRONJOB_API_KEY"
+ACCOUNT_KEY_PREFIX = "CRONJOB_API_KEY_"
+ACCOUNT_VAR = "CRONJOB_ACCOUNT"
+DEFAULT_ACCOUNT = "default"
+
 JOB_STATUS = {
     0: "Sin ejecutar / desconocido",
     1: "OK",
@@ -79,15 +86,36 @@ class CronJobError(RuntimeError):
 # --------------------------------------------------------------------------- API
 
 
-def _headers() -> dict[str, str]:
-    key = os.environ.get("CRONJOB_API_KEY", "").strip()
-    if not key:
-        raise CronJobError("CRONJOB_API_KEY no está definida en el entorno")
-    return {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+def _accounts() -> dict[str, str]:
+    """Cuentas configuradas: CRONJOB_API_KEY -> 'default', CRONJOB_API_KEY_<NOMBRE> -> '<nombre>'."""
+    accounts: dict[str, str] = {}
+    default_key = os.environ.get(DEFAULT_KEY_VAR, "").strip()
+    if default_key:
+        accounts[DEFAULT_ACCOUNT] = default_key
+    for var, value in os.environ.items():
+        if var.startswith(ACCOUNT_KEY_PREFIX) and value.strip():
+            accounts[var[len(ACCOUNT_KEY_PREFIX):].lower()] = value.strip()
+    return accounts
 
 
-def _request(method: str, path: str, payload: dict | None = None) -> dict:
-    with httpx.Client(base_url=ENDPOINT, headers=_headers(), timeout=TIMEOUT_S) as client:
+def _selected_account(account: str | None) -> str:
+    return (account or os.environ.get(ACCOUNT_VAR, "") or DEFAULT_ACCOUNT).strip().lower()
+
+
+def _headers(account: str | None = None) -> dict[str, str]:
+    accounts = _accounts()
+    name = _selected_account(account)
+    if not accounts:
+        raise CronJobError(
+            f"No hay ninguna API key configurada: define {DEFAULT_KEY_VAR} o {ACCOUNT_KEY_PREFIX}<NOMBRE>"
+        )
+    if name not in accounts:
+        raise CronJobError(f"Cuenta '{name}' no configurada. Disponibles: {', '.join(sorted(accounts))}")
+    return {"Authorization": f"Bearer {accounts[name]}", "Content-Type": "application/json"}
+
+
+def _request(method: str, path: str, payload: dict | None = None, account: str | None = None) -> dict:
+    with httpx.Client(base_url=ENDPOINT, headers=_headers(account), timeout=TIMEOUT_S) as client:
         resp = client.request(method, path, json=payload)
     if resp.is_error:
         try:
@@ -279,10 +307,30 @@ def _extended_fields(headers: dict[str, str] | None, body: str | None) -> dict:
 # --------------------------------------------------------------- herramientas
 
 
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+def cronjob_list_accounts() -> str:
+    """Lista las cuentas de cron-job.org configuradas (solo nombres, nunca las claves) y cuál se usa por defecto.
+
+    Pasa el nombre como 'account' en las demás herramientas para usar otra cuenta.
+    """
+    accounts = _accounts()
+    if not accounts:
+        return f"No hay cuentas configuradas: define {DEFAULT_KEY_VAR} o {ACCOUNT_KEY_PREFIX}<NOMBRE>."
+    selected = _selected_account(None)
+    lines = ["Cuentas configuradas:"]
+    lines += [f"  {name}{' (por defecto)' if name == selected else ''}" for name in sorted(accounts)]
+    if selected not in accounts:
+        lines.append(f"Aviso: {ACCOUNT_VAR}='{selected}' no corresponde a ninguna cuenta configurada.")
+    return "\n".join(lines)
+
+
 @mcp.tool(annotations=READ_ONLY)
-def cronjob_list_jobs() -> str:
-    """Lista todos los cron jobs de la cuenta cron-job.org (título, estado, horario, próximas ejecuciones)."""
-    data = _request("GET", "/jobs")
+def cronjob_list_jobs(account: str | None = None) -> str:
+    """Lista todos los cron jobs de la cuenta cron-job.org (título, estado, horario, próximas ejecuciones).
+
+    account: cuenta de cron-job.org (ver cronjob_list_accounts); por defecto CRONJOB_ACCOUNT o "default".
+    """
+    data = _request("GET", "/jobs", account=account)
     jobs = data.get("jobs", [])
     if not jobs:
         return "No hay cron jobs en la cuenta."
@@ -295,12 +343,13 @@ def cronjob_list_jobs() -> str:
 
 
 @mcp.tool(annotations=READ_ONLY)
-def cronjob_job_details(job_id: int) -> str:
+def cronjob_job_details(job_id: int, account: str | None = None) -> str:
     """Configuración completa de un cron job: auth, notificaciones, headers/body y horario.
 
     Los valores de headers con credenciales (Authorization, tokens, cookies...) se ocultan.
+    account: cuenta de cron-job.org (ver cronjob_list_accounts); por defecto CRONJOB_ACCOUNT o "default".
     """
-    job = _request("GET", f"/jobs/{job_id}").get("jobDetails") or {}
+    job = _request("GET", f"/jobs/{job_id}", account=account).get("jobDetails") or {}
     if not job:
         return f"No se encontró el job {job_id}."
     auth = job.get("auth") or {}
@@ -322,11 +371,14 @@ def cronjob_job_details(job_id: int) -> str:
 
 
 @mcp.tool(annotations=READ_ONLY)
-def cronjob_job_history(job_id: int, limit: int = 20) -> str:
-    """Historial de ejecuciones de un cron job: estado, httpStatus, duración, tiempos y próximas ejecuciones."""
+def cronjob_job_history(job_id: int, limit: int = 20, account: str | None = None) -> str:
+    """Historial de ejecuciones de un cron job: estado, httpStatus, duración, tiempos y próximas ejecuciones.
+
+    account: cuenta de cron-job.org (ver cronjob_list_accounts); por defecto CRONJOB_ACCOUNT o "default".
+    """
     if not 1 <= limit <= 200:
         raise ValueError("limit debe estar entre 1 y 200")
-    data = _request("GET", f"/jobs/{job_id}/history")
+    data = _request("GET", f"/jobs/{job_id}/history", account=account)
     history = data.get("history", [])[:limit]
     predictions = data.get("predictions") or []
     if not history and not predictions:
@@ -348,12 +400,13 @@ def cronjob_job_history(job_id: int, limit: int = 20) -> str:
 
 
 @mcp.tool(annotations=READ_ONLY)
-def cronjob_job_history_detail(job_id: int, identifier: str) -> str:
+def cronjob_job_history_detail(job_id: int, identifier: str, account: str | None = None) -> str:
     """Detalle de una ejecución concreta: headers y body de la respuesta (requiere saveResponses activado).
 
     Los headers con credenciales (Set-Cookie, tokens...) se ocultan.
+    account: cuenta de cron-job.org (ver cronjob_list_accounts); por defecto CRONJOB_ACCOUNT o "default".
     """
-    item = _request("GET", f"/jobs/{job_id}/history/{identifier}").get("jobHistoryDetails") or {}
+    item = _request("GET", f"/jobs/{job_id}/history/{identifier}", account=account).get("jobHistoryDetails") or {}
     if not item:
         return f"No se encontró el historial {identifier} para el job {job_id}."
     stats = item.get("stats") or {}
@@ -377,9 +430,12 @@ def cronjob_job_history_detail(job_id: int, identifier: str) -> str:
 
 
 @mcp.tool(annotations=READ_ONLY)
-def cronjob_list_folders() -> str:
-    """Lista las carpetas de organización de la cuenta."""
-    folders = _request("GET", "/folders").get("folders", [])
+def cronjob_list_folders(account: str | None = None) -> str:
+    """Lista las carpetas de organización de la cuenta.
+
+    account: cuenta de cron-job.org (ver cronjob_list_accounts); por defecto CRONJOB_ACCOUNT o "default".
+    """
+    folders = _request("GET", "/folders", account=account).get("folders", [])
     if not folders:
         return "No hay carpetas (todos los jobs están en la raíz)."
     return "Carpetas:\n" + "\n".join(f"  {f.get('folderId')}: {f.get('title')}" for f in folders)
@@ -408,6 +464,7 @@ def cronjob_create_job(
     notify_on_failure: bool | None = None,
     notify_on_success: bool | None = None,
     notify_on_disable: bool | None = None,
+    account: str | None = None,
 ) -> str:
     """Crea un nuevo cron job.
 
@@ -418,6 +475,7 @@ def cronjob_create_job(
     expires_at: formato YYYYMMDDhhmmss (0 = no caduca).
     request_timeout: segundos (-1 = valor por defecto de la cuenta).
     headers/body: cabeceras y cuerpo de la petición (útil para POST/PUT/PATCH).
+    account: cuenta de cron-job.org (ver cronjob_list_accounts); por defecto CRONJOB_ACCOUNT o "default".
     """
     schedule = {"timezone": timezone, "expiresAt": expires_at}
     for field, values in (
@@ -448,7 +506,7 @@ def cronjob_create_job(
     if extended := _extended_fields(headers, body):
         job["extendedData"] = extended
 
-    job_id = _require(_request("PUT", "/jobs", {"job": job}), "jobId")
+    job_id = _require(_request("PUT", "/jobs", {"job": job}, account=account), "jobId")
     return f"Cron job creado con ID {job_id} (URL: {url}, horario: {_fmt_schedule(schedule)})."
 
 
@@ -477,12 +535,14 @@ def cronjob_update_job(
     notify_on_failure: bool | None = None,
     notify_on_success: bool | None = None,
     notify_on_disable: bool | None = None,
+    account: str | None = None,
 ) -> str:
     """Actualiza un cron job existente. Solo se modifican los campos indicados.
 
     Los campos de horario, headers/body y notificaciones se combinan con la configuración
     actual del job (se consulta antes; cuenta como una petición más a la API), así que
     basta con pasar lo que cambia. Mismos formatos que cronjob_create_job.
+    account: cuenta de cron-job.org (ver cronjob_list_accounts); por defecto CRONJOB_ACCOUNT o "default".
     """
     job = _job_fields(
         url=url,
@@ -502,7 +562,7 @@ def cronjob_update_job(
     auth = _auth_fields(auth_enabled, auth_user, auth_password)
 
     if schedule or notification or extended:
-        current = _request("GET", f"/jobs/{job_id}").get("jobDetails") or {}
+        current = _request("GET", f"/jobs/{job_id}", account=account).get("jobDetails") or {}
         if not current:
             return f"No se encontró el job {job_id}."
         for key, changes in (("schedule", schedule), ("notification", notification), ("extendedData", extended)):
@@ -513,35 +573,47 @@ def cronjob_update_job(
 
     if not job:
         return "No se indicó ningún campo a actualizar."
-    _request("PATCH", f"/jobs/{job_id}", {"job": job})
+    _request("PATCH", f"/jobs/{job_id}", {"job": job}, account=account)
     return f"Cron job {job_id} actualizado: {', '.join(job)}."
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
-def cronjob_delete_job(job_id: int) -> str:
-    """Elimina permanentemente un cron job. No se puede deshacer."""
-    _request("DELETE", f"/jobs/{job_id}")
+def cronjob_delete_job(job_id: int, account: str | None = None) -> str:
+    """Elimina permanentemente un cron job. No se puede deshacer.
+
+    account: cuenta de cron-job.org (ver cronjob_list_accounts); por defecto CRONJOB_ACCOUNT o "default".
+    """
+    _request("DELETE", f"/jobs/{job_id}", account=account)
     return f"Cron job {job_id} eliminado."
 
 
 @mcp.tool(annotations=WRITE)
-def cronjob_create_folder(title: str) -> str:
-    """Crea una carpeta para organizar cron jobs (título único en la cuenta)."""
-    folder_id = _require(_request("PUT", "/folders", {"folder": {"title": title}}), "folderId")
+def cronjob_create_folder(title: str, account: str | None = None) -> str:
+    """Crea una carpeta para organizar cron jobs (título único en la cuenta).
+
+    account: cuenta de cron-job.org (ver cronjob_list_accounts); por defecto CRONJOB_ACCOUNT o "default".
+    """
+    folder_id = _require(_request("PUT", "/folders", {"folder": {"title": title}}, account=account), "folderId")
     return f"Carpeta creada con ID {folder_id} (título: {title})."
 
 
 @mcp.tool(annotations=WRITE)
-def cronjob_rename_folder(folder_id: int, title: str) -> str:
-    """Renombra una carpeta existente."""
-    _request("PATCH", f"/folders/{folder_id}", {"folder": {"title": title}})
+def cronjob_rename_folder(folder_id: int, title: str, account: str | None = None) -> str:
+    """Renombra una carpeta existente.
+
+    account: cuenta de cron-job.org (ver cronjob_list_accounts); por defecto CRONJOB_ACCOUNT o "default".
+    """
+    _request("PATCH", f"/folders/{folder_id}", {"folder": {"title": title}}, account=account)
     return f"Carpeta {folder_id} renombrada a '{title}'."
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
-def cronjob_delete_folder(folder_id: int) -> str:
-    """Elimina una carpeta; los jobs que contiene pasan a la carpeta raíz."""
-    _request("DELETE", f"/folders/{folder_id}")
+def cronjob_delete_folder(folder_id: int, account: str | None = None) -> str:
+    """Elimina una carpeta; los jobs que contiene pasan a la carpeta raíz.
+
+    account: cuenta de cron-job.org (ver cronjob_list_accounts); por defecto CRONJOB_ACCOUNT o "default".
+    """
+    _request("DELETE", f"/folders/{folder_id}", account=account)
     return f"Carpeta {folder_id} eliminada (sus jobs se movieron a la raíz)."
 
 

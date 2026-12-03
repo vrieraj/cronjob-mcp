@@ -8,10 +8,12 @@ class FakeAPI:
 
     def __init__(self, responses=None):
         self.calls = []
+        self.accounts = []
         self.responses = responses or {}
 
-    def __call__(self, method, path, payload=None):
+    def __call__(self, method, path, payload=None, account=None):
         self.calls.append((method, path, payload))
+        self.accounts.append(account)
         return self.responses.get((method, path), {})
 
 
@@ -174,3 +176,65 @@ def test_tool_annotations():
     assert tools["cronjob_delete_job"].annotations.destructiveHint is True
     assert tools["cronjob_list_jobs"].annotations.readOnlyHint is True
     assert set(tools["cronjob_create_job"].inputSchema["required"]) == {"url", "minutes", "hours"}
+
+
+# ---------------------------------------------------------------- multicuenta
+
+
+@pytest.fixture
+def env(monkeypatch):
+    for var in list(srv.os.environ):
+        if var.startswith("CRONJOB_"):
+            monkeypatch.delenv(var)
+    return monkeypatch
+
+
+def test_accounts_from_env(env):
+    env.setenv("CRONJOB_API_KEY", "k-default")
+    env.setenv("CRONJOB_API_KEY_TRABAJO", " k-trabajo ")
+    env.setenv("CRONJOB_API_KEY_VACIA", "")
+    assert srv._accounts() == {"default": "k-default", "trabajo": "k-trabajo"}
+
+
+def test_headers_select_account(env):
+    env.setenv("CRONJOB_API_KEY", "k-default")
+    env.setenv("CRONJOB_API_KEY_TRABAJO", "k-trabajo")
+    assert srv._headers()["Authorization"] == "Bearer k-default"
+    assert srv._headers("Trabajo")["Authorization"] == "Bearer k-trabajo"
+    env.setenv("CRONJOB_ACCOUNT", "trabajo")
+    assert srv._headers()["Authorization"] == "Bearer k-trabajo"
+    assert srv._headers("default")["Authorization"] == "Bearer k-default"
+
+
+def test_headers_unknown_account(env):
+    env.setenv("CRONJOB_API_KEY_TRABAJO", "k")
+    with pytest.raises(srv.CronJobError, match="Disponibles: trabajo"):
+        srv._headers()
+    env.delenv("CRONJOB_API_KEY_TRABAJO")
+    with pytest.raises(srv.CronJobError, match="No hay ninguna API key"):
+        srv._headers()
+
+
+def test_list_accounts_never_shows_keys(env):
+    env.setenv("CRONJOB_API_KEY", "secret-1")
+    env.setenv("CRONJOB_API_KEY_TRABAJO", "secret-2")
+    env.setenv("CRONJOB_ACCOUNT", "trabajo")
+    out = srv.cronjob_list_accounts()
+    assert "secret" not in out
+    assert "trabajo (por defecto)" in out
+    assert "default" in out
+
+
+def test_tools_pass_account(api):
+    srv.cronjob_update_job(job_id=7, enabled=True, account="trabajo")
+    srv.cronjob_delete_job(job_id=7, account="trabajo")
+    srv.cronjob_list_jobs()
+    assert api.accounts == ["trabajo", "trabajo", None]
+
+
+def test_all_tools_accept_account():
+    import asyncio
+
+    for tool in asyncio.run(srv.mcp.list_tools()):
+        if tool.name != "cronjob_list_accounts":
+            assert "account" in tool.inputSchema["properties"], tool.name
